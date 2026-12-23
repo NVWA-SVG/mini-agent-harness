@@ -1,0 +1,172 @@
+# mini-agent-harness
+
+> 从零用 Python 实现的最小可用 Agent Harness（**零 Agent 框架依赖**，无 LangGraph / OpenHands / OpenClaw / LangChain）。  
+> 对应《2026年 Agent harness 技术笔试题》Part 1 实战代码交付，并与 Part 2 架构设计答卷严格互证。
+
+## 核心特性
+
+- **原生 OpenAI-compatible Tool Calling**：基于 `openai` SDK 对接 DeepSeek（或任意 OpenAI-compatible 接口），支持多工具调用、指数退避重试与 `reasoning_content` 提取。
+- **RBAC 级多 Session 物理隔离**：`todo` 等工具的 JSON Schema **绝不暴露 `session_id` / `user_id`**，身份参数由 Runtime 通过 `ToolContext` 在代码层强注入；窗口对话与待办分别按 `(user_id, session_id)` 物理落盘至独立文件，重启可无缝续聊。
+- **KV Cache 友好型上下文管理**：静态 System Prompt + 按名称固定排序的 Tool Schema 置顶（L1–L6 命中区）；动态记忆召回与步数预算提醒放在请求副本尾部（L7–L8 增量区）；高水位低频批量压缩，按完整回合切分绝不劈裂 `assistant(tool_calls)` ↔ `tool` 配对。
+- **防翻车止损套件与观测**：内置 `max_steps` 硬上限 + 剩余步数收敛提示、`LoopDetector` 重复调用熔断、结构化错误回灌自愈、单条输出 60/40 Bounded Output 截断，以及 `trace.jsonl` 全链路观测日志。
+- **离线全量评测与安全门禁**：提供 `MockLLMProvider` 驱动的 `eval_cases.jsonl`（T01–T08）数据驱动评测集 + `test_security.py` 静态密钥与 Schema 泄漏扫描，**无需 API Key 一键跑通全部离线测试**。
+
+---
+
+## 快速开始与运行方式
+
+### 1. 环境准备
+
+要求 Python `3.11+`（本地验证环境：`Python 3.12.4` / `pytest 9.0.3`）。
+
+```bash
+cd mini-agent-harness
+pip install -e ".[dev]"
+```
+
+> [!CAUTION]
+> **安全红线**：**千万不要在代码、测试或 Git 提交中写入真实 LLM API Key。**  
+> 本项目仅从操作系统环境变量或本地未跟踪的 `.env` 文件读取密钥（`.env` 已列入 `.gitignore`）。
+
+```bash
+cp .env.example .env
+# 在本地 .env 中填入你的 DEEPSEEK_API_KEY，切勿提交 .env
+```
+
+或在终端临时注入环境变量（PowerShell 示例）：
+
+```powershell
+$env:DEEPSEEK_API_KEY="your_local_key"
+```
+
+### 2. 运行测试
+
+```bash
+# 1) 离线全套测试（默认跳过 live，无需 API Key）
+pytest -v
+
+# 2) 可选：真实 DeepSeek API 多窗口冒烟测试
+pytest -v -m live tests/test_live_deepseek.py
+```
+
+最近一次实测结果：
+- 离线套件：`28 passed, 1 deselected in 1.53s`
+- 真机冒烟：`1 passed in 5.56s`（跨 `win1`/`win2` 真实调用 `weather` + `todo` 并校验隔离）
+
+### 3. 启动交互式多窗口 CLI
+
+```bash
+# 连接真实 DeepSeek API（带 --verbose 实时打印每步 trace）
+python cli.py --user user_a --session win1 --verbose
+
+# 离线演示模式（不消耗 API Token）
+python cli.py --user user_a --session win1 --mock --verbose
+```
+
+CLI 内置命令：`/new [id]`（新建并切换窗口）、`/switch <id>`（切换窗口）、`/sessions`（列出窗口）、`/todos`（查看当前窗口隔离待办）、`/compact`（手动压缩）、`/trace`（查看日志路径）、`/help`、`/exit`。
+
+---
+
+## 系统架构设计
+
+```mermaid
+flowchart TB
+    CLI["cli.py / Caller"] --> Runtime["AgentRuntime (src/mini_agent/runtime.py)"]
+    Runtime --> Session["SessionManager (JSONL 多窗口隔离)"]
+    Runtime --> Context["ContextManager (L1-L6 静态前缀 / 高水位原子压缩 / L7-L8 尾部注入)"]
+    Runtime --> MemoryHook["memory_retriever Hook (可选 Pre-turn 轻索引召回)"]
+    Runtime --> LLM["LLMProvider (DeepSeekProvider / MockLLMProvider)"]
+    LLM --> Parser["parser.py (thought 剥离 + tool_calls JSON 容错)"]
+    Runtime --> Registry["ToolRegistry (稳定排序 Schema + Pydantic 校验 + Bounded Output)"]
+    Registry --> Tools["Tools: todo / calculator(AST) / weather / search / read_docs"]
+    Session --> TodoStore["TodoStore (按 user_id/session_id 物理隔离)"]
+    Runtime --> Tracer["RunTracer (logs/trace.jsonl)"]
+```
+
+### 模块职责索引
+
+| 模块 | 文件路径 | 职责与核心不变量 |
+| :--- | :--- | :--- |
+| 配置与类型 | [config.py](./src/mini_agent/config.py), [types.py](./src/mini_agent/types.py) | 环境变量加载（`api_key` 设 `repr=False`）；统一消息/工具/状态/Trace 数据结构 |
+| LLM 适配 | [deepseek.py](./src/mini_agent/llm/deepseek.py), [mock.py](./src/mini_agent/llm/mock.py) | 原生 `tools/tool_calls`、指数退避重试、思考内容提取、确定性快照 Mock |
+| 输出解析 | [parser.py](./src/mini_agent/parser.py) | 提取 `reasoning_content` 与 `<thought>`/`<think>`（仅落 Trace），畸形 JSON 不崩溃 |
+| 工具系统 | [base.py](./src/mini_agent/tools/base.py), [registry.py](./src/mini_agent/tools/registry.py) | 工具名固定排序、结构化错误回灌、60/40 输出截断、`ToolContext` 代码层强注入 |
+| 内置工具 | [todo.py](./src/mini_agent/tools/todo.py), [calculator.py](./src/mini_agent/tools/calculator.py), [weather.py](./src/mini_agent/tools/weather.py), [search.py](./src/mini_agent/tools/search.py) | 物理隔离 Todo CRUD、AST 安全计算器（禁 `eval`）、Mock 天气与搜索、`read_docs` 防路径穿越 |
+| 会话管理 | [manager.py](./src/mini_agent/session/manager.py) | `(user_id, session_id)` 唯一隔离，JSONL 事件流持久化（`meta`/`message`/`compaction`） |
+| 上下文管理 | [context.py](./src/mini_agent/context.py) | KV Cache 分层组装、高水位低频压缩、完整 Turn 切分、`validate_tool_call_pairing` 校验 |
+| 主循环与观测 | [runtime.py](./src/mini_agent/runtime.py), [tracer.py](./src/mini_agent/tracer.py) | Step 1–4 Loop、`max_steps` 预算收尾、`LoopDetector` 熔断、`trace.jsonl` 落盘 |
+
+---
+
+## Context 信息入栈与压缩策略
+
+| 信息类型 | 是否进入跨轮 Context | 放置位置 / 处理策略 | 原因 |
+| :--- | :--- | :--- | :--- |
+| System Prompt + Tool Schemas | 是 | **L1–L6 静态前缀**（工具名固定排序） | 不含时间/动态 Todo，最大化 Prefix / KV Cache 命中 |
+| 历史压缩摘要 `running_summary` | 是（高水位触发后） | 紧随 System 之后，成对 `user`/`assistant` 消息 | 低频批量更新（默认 75% 水位 / 12 轮触发），避免每轮击穿缓存 |
+| 近期完整对话链（`user`/`assistant`/`tool`） | 是（保留最近 K 轮） | 活跃历史区 | 保障纯对话与带工具指代追问流畅、协议配对合法 |
+| 模型思考过程（`reasoning_content` / `<thought>`） | **否** | **仅写入 `trace.jsonl`**，不写入 `Message` | 防止跨厂商回填报错、减少 Token 浪费与上下文污染 |
+| 超长工具输出（>2000 字符） | 是（截断后） | **60% 头 + 40% 尾 Bounded Output** | 保留关键开头结构与尾部汇总，防止单次返回打爆窗口 |
+| 剩余步数提醒 `budget_hint` | 仅当前请求副本 | **L7–L8 尾部**（追加在最新 `tool` 或 `user` 消息） | 严格遵循 OpenAI/DeepSeek 角色交替，不污染静态前缀与持久化历史 |
+
+---
+
+## Memory 的召回时机与放置方式说明
+
+> 对应题目「提交内容」专项要求，并与 [docs/architecture_design.md](./docs/architecture_design.md) 模块二・题 1 互证。
+
+### 1. 召回时机：双轨制
+
+- **Pre-turn 自动轻索引召回（已预留钩子）**：在每轮用户输入落盘前、高水位压缩检查之后，由 `AgentRuntime` 调用注入的 `memory_retriever(user_id, session_id, user_input)`（见 [runtime.py](./src/mini_agent/runtime.py)），适合注入高置信度、低 Token 占用的用户长期偏好或近期关键背景（Top-3）。
+- **Agentic Tool 按需深召回（生产扩展位）**：当历史跨度大（如半个月前的细节）、轻索引不足以回答时，可注册 `memory_search` 工具由模型自主决定何时查库、查哪个时间范围。
+- **Query 前置改写与重排原则**：在接入外部记忆库时，应先结合近期 2 轮对话完成指代消解再检索，避免“上次那个多少钱”直接空召回；采用 **BM25 + Dense Vector 混合检索 + RRF 融合**，并叠加**分类型时间衰减**与**事实型 `Supersede` 冲突消解**（只召回 `status=active` 最新事实，旧记录保留追溯但不直接误导回答）。
+
+### 2. 放置方式：严格放在 L7–L8 尾部动态区
+
+```text
+[L1-L6 静态命中区]   system_prompt  +  sorted tool schemas       <- 字节级冻结，保 KV Cache
+[半静态摘要区]       running_summary (user/assistant pair)       <- 仅高水位触发时更新
+[活跃对话区]         recent K complete turns (user/assistant/tool)
+[L7-L8 动态尾部区]   <memory_context>...</memory_context>        <- 仅注入请求副本最新 user 消息
+                     + user_input (+ optional budget_hint)
+```
+
+关键实现保障（见 [context.py](./src/mini_agent/context.py)）：
+1. **绝不塞进 System Prompt**：避免每轮记忆召回变动击穿整个前缀的 KV Cache。
+2. **不污染持久化历史**：`<memory_context>` 仅在 `build_messages()` 生成的请求副本中前置拼接到最新 `user` 消息上，`state.messages` 与 JSONL 磁盘记录始终保持纯净的原始用户输入，防止历史召回内容在后续轮次里反复堆叠。
+3. **显式标签边界**：用 `<memory_context>` 包裹并与当前提问清晰分隔，便于模型区分“历史背景”与“当前指令”。
+
+---
+
+## 测试覆盖与 Trace 样例
+
+### 离线评测矩阵（`tests/eval_cases.jsonl`）
+
+| 用例 | 场景 | 核心断言 |
+| :--- | :--- | :--- |
+| `T01` | 纯对话直出 | 无工具调用、直接回复、`reasoning_content` 不回填 |
+| `T02` | 单步工具调用 | `calculator` 正常执行与结果回填 |
+| `T03` | 多步工具链 | `weather` → `todo` 两步串联 |
+| `T04` | 多窗口物理隔离 | 用户 A 在 `win1` 查天气记待办 ↔ `win2` 写周报记待办交替追问并重载验证零串台 |
+| `T05` | 追问场景 | 纯对话指代追问 + 带工具指代追问 |
+| `T06` | 高水位压缩 | 触发压缩、体积收敛、摘要保留关键事实、`tool_call_id` 配对合法 |
+| `T07` | 异常自愈 | 畸形 JSON / 未知工具 / 除零异常均回灌结构化错误并自纠正成功 |
+| `T08` | 止损熔断 | `max_steps` 优雅收尾与 `LoopDetector` 重复调用熔断 |
+| 安全 | [test_security.py](./tests/test_security.py) | 静态扫描仓库零硬编码密钥；所有 Tool Schema 不含 `session_id` / `user_id` |
+
+### `trace.jsonl` 输出样例（真实格式）
+
+```json
+{"trace_id": "848c5f210a48", "user_id": "user_a", "session_id": "win1", "turn_id": 1, "step": 1, "event_type": "llm", "timestamp": "2026-12-23T12:27:15.343919+00:00", "llm_ms": 998.23, "usage": {"prompt_tokens": 1012, "completion_tokens": 22, "total_tokens": 1034}, "detail": "tool_calls=0"}
+{"trace_id": "848c5f210a48", "user_id": "user_a", "session_id": "win1", "turn_id": 1, "step": 1, "event_type": "final", "timestamp": "2026-12-23T12:27:15.347432+00:00", "detail": "completed"}
+```
+
+当触发工具调用或压缩时，同一 `trace_id` 下还会追加 `event_type="tool"`（含 `tool_call`、`tool_result`、`tool_ms`、`error_type`）与 `event_type="compaction"` 事件；`llm` 事件的 `usage` 同时记录 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`（兼容 OpenAI `prompt_tokens_details.cached_tokens`），用于量化验证 KV Cache 命中效果。
+
+---
+
+## 文档导航
+
+- [架构设计题答卷（五模块各选一题）](./docs/architecture_design.md)
+- [架构设计拓展题学习笔记（其余五题）](./docs/architecture_study_notes.md)
+- [AI Prompt 与问题解决记录](./docs/ai_workflow.md)
