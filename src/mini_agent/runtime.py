@@ -90,6 +90,7 @@ class AgentRuntime:
         step: int,
         reason: str,
         fallback_text: str,
+        on_event: Callable[[StepTrace], None] | None = None,
     ) -> str:
         """Request a graceful final summary with tools disabled."""
         messages = self.context_manager.build_messages(
@@ -119,7 +120,8 @@ class AgentRuntime:
                     },
                     reasoning=parsed.thought,
                     detail="graceful_wrap_up",
-                )
+                ),
+                extra_on_event=on_event,
             )
             return answer
         except Exception as exc:
@@ -133,11 +135,18 @@ class AgentRuntime:
                     event_type="error",
                     error_type=type(exc).__name__,
                     detail=f"Wrap-up failed: {exc}",
-                )
+                ),
+                extra_on_event=on_event,
             )
             return fallback_text
 
-    def run_turn(self, user_id: str, session_id: str, user_input: str) -> TurnResult:
+    def run_turn(
+        self,
+        user_id: str,
+        session_id: str,
+        user_input: str,
+        on_event: Callable[[StepTrace], None] | None = None,
+    ) -> TurnResult:
         trace_id = uuid.uuid4().hex[:12]
         cleaned_input = user_input.strip()
         state = self.session_manager.get_or_create(user_id, session_id)
@@ -180,7 +189,8 @@ class AgentRuntime:
                         event_type="compaction",
                         compacted=True,
                         detail=f"messages {before_count} -> {len(state.messages)}; compacted_turns={state.compacted_turns}",
-                    )
+                    ),
+                    extra_on_event=on_event,
                 )
 
         # Optional L7-L8 memory retrieval hook (never mutates static system prompt).
@@ -238,7 +248,8 @@ class AgentRuntime:
                         event_type="error",
                         error_type="llm_provider_error",
                         detail=str(exc),
-                    )
+                    ),
+                    extra_on_event=on_event,
                 )
                 return TurnResult(
                     session_id=session_id,
@@ -270,7 +281,8 @@ class AgentRuntime:
                     },
                     reasoning=parsed.thought,
                     detail=f"tool_calls={len(parsed.tool_calls)}",
-                )
+                ),
+                extra_on_event=on_event,
             )
 
             # Final answer path (no tool calls requested).
@@ -289,7 +301,8 @@ class AgentRuntime:
                         step=step,
                         event_type="final",
                         detail="completed",
-                    )
+                    ),
+                    extra_on_event=on_event,
                 )
                 return TurnResult(
                     session_id=session_id,
@@ -342,7 +355,8 @@ class AgentRuntime:
                         tool_call=tc.to_dict(),
                         tool_result=result.to_dict(),
                         error_type=result.error_type,
-                    )
+                    ),
+                    extra_on_event=on_event,
                 )
                 if tripped_tool is None and loop_detector.record(tc, result.ok):
                     tripped_tool = tc.name
@@ -358,7 +372,8 @@ class AgentRuntime:
                         event_type="loop_break",
                         error_type="loop_detected",
                         detail=f"Repeated call detected on tool '{tripped_tool}'.",
-                    )
+                    ),
+                    extra_on_event=on_event,
                 )
                 fallback = (
                     f"Stopped early because tool '{tripped_tool}' was called repeatedly "
@@ -374,6 +389,7 @@ class AgentRuntime:
                         "what succeeded, what failed, and suggested next steps."
                     ),
                     fallback_text=fallback,
+                    on_event=on_event,
                 )
                 self.session_manager.append_message(
                     state,
@@ -388,7 +404,8 @@ class AgentRuntime:
                         step=step + 1,
                         event_type="final",
                         detail="loop_detected",
-                    )
+                    ),
+                    extra_on_event=on_event,
                 )
                 return TurnResult(
                     session_id=session_id,
@@ -416,6 +433,7 @@ class AgentRuntime:
                 "Provide a concise summary of current progress and remaining items."
             ),
             fallback_text=fallback,
+            on_event=on_event,
         )
         self.session_manager.append_message(
             state,
@@ -430,7 +448,8 @@ class AgentRuntime:
                 step=self.config.max_steps + 1,
                 event_type="final",
                 detail="max_steps",
-            )
+            ),
+            extra_on_event=on_event,
         )
         return TurnResult(
             session_id=session_id,

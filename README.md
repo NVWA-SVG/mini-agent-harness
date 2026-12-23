@@ -50,10 +50,43 @@ pytest -v -m live tests/test_live_deepseek.py
 ```
 
 最近一次实测结果：
-- 离线套件：`28 passed, 1 deselected in 1.53s`
+- 离线套件：`31 passed, 1 deselected in 2.47s`
 - 真机冒烟：`1 passed in 5.56s`（跨 `win1`/`win2` 真实调用 `weather` + `todo` 并校验隔离）
 
-### 3. 启动交互式多窗口 CLI
+### 3. 启动可视化 Web 控制台（FastAPI + 实时 SSE 三栏界面）
+
+```bash
+# 连接真实 DeepSeek API（前后端同源，零构建）
+python server.py --host 127.0.0.1 --port 8000
+
+# 离线 Mock 演示模式
+python server.py --host 127.0.0.1 --port 8000 --mock
+```
+
+打开浏览器访问 `http://127.0.0.1:8000`：
+- **左栏（会话区）**：切换 `user_id`、新建/切换会话（支持中文与特殊字符，零碰撞隔离）。
+- **中栏（对话区）**：通过 `POST /api/chat/stream`（SSE）实时流式展示每一步 `llm` / `tool` / `compaction` / `loop_break` / `final` 事件，历史消息支持折叠查看工具轨迹。
+- **右栏（状态与可观测面板）**：当前会话隔离 Todo 增删改查、Context Token 水位条与 75% 阈值标线、`prompt_cache_hit_tokens` 命中率统计、`running_summary` 预览、「手动压缩」按钮与最近 Trace 时间线。
+
+后端并发与线程安全保障：
+- 同步路由使用普通 `def` 交由线程池执行，SSE 流式路由使用独立工作线程 + `asyncio.Queue`（`call_soon_threadsafe`），绝不阻塞事件循环；
+- `SessionLockPool` 按 `(user_id, session_id)` 加细粒度锁，同会话串行写、跨会话并发互不影响；
+- `RunTracer` 写文件加互斥锁，并通过 `run_turn(..., on_event=...)` 支持单请求级事件回调隔离。
+
+主要 API 接口：
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /api/health` | 健康检查、运行模式（live/mock）与工具清单 |
+| `GET /api/sessions?user_id=...` | 列出指定用户的所有会话 |
+| `POST /api/sessions` | 新建会话 |
+| `GET /api/sessions/{session_id}/history?user_id=...` | 读取会话历史、`running_summary`、Context/Cache 统计与最近 Trace |
+| `GET/POST/PATCH/DELETE /api/sessions/{session_id}/todos...` | 当前会话物理隔离的 Todo CRUD |
+| `POST /api/sessions/{session_id}/compact` | 手动触发高水位压缩并持久化 |
+| `POST /api/chat` | V1 同步对话接口 |
+| `POST /api/chat/stream` | V2 实时 SSE 流式对话接口 |
+
+### 4. 启动交互式多窗口 CLI
 
 ```bash
 # 连接真实 DeepSeek API（带 --verbose 实时打印每步 trace）

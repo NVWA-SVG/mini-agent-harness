@@ -13,11 +13,13 @@ _SECRET_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b")
 
 def test_no_hardcoded_api_keys_in_repo() -> None:
     targets: list[Path] = []
-    for folder in ("src", "tests"):
+    for folder in ("src", "tests", "static"):
         base = REPO_ROOT / folder
         if base.exists():
-            targets.extend(p for p in base.rglob("*") if p.is_file() and p.suffix in {".py", ".jsonl", ".toml", ".md"})
-    for fname in ("cli.py", ".env.example", "pyproject.toml"):
+            targets.extend(
+                p for p in base.rglob("*") if p.is_file() and p.suffix in {".py", ".jsonl", ".toml", ".md", ".html"}
+            )
+    for fname in ("cli.py", "server.py", ".env.example", "pyproject.toml"):
         candidate = REPO_ROOT / fname
         if candidate.exists():
             targets.append(candidate)
