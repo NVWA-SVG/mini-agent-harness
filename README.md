@@ -2,7 +2,8 @@
 
 > 从零用 Python 实现的最小可用 Agent Harness（**零 Agent 框架依赖**，无 LangGraph / OpenHands / OpenClaw / LangChain）。  
 > 对应《2026年 Agent harness 技术笔试题》Part 1 实战代码交付，并与 Part 2 架构设计答卷严格互证。  
-> Part 2 架构设计答卷（五模块各选一题）：[docs/architecture_design.md](./docs/architecture_design.md) ｜ 黑白阅读版 PDF：[架构设计题.pdf](./架构设计题.pdf)。
+> Part 2 架构设计答卷（五模块各选一题）：[docs/architecture_design.md](./docs/architecture_design.md) ｜ 黑白阅读版 PDF：[架构设计题.pdf](./架构设计题.pdf)  
+> AI Prompt 与问题解决记录：[docs/ai_workflow.md](./docs/ai_workflow.md)
 
 ## 核心特性
 
