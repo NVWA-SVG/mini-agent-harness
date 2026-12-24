@@ -186,3 +186,27 @@ def test_session_manager_skips_corrupted_jsonl_line(tmp_path) -> None:
 
     reloaded = SessionManager(tmp_path / "data").get_or_create("user_a", "crash_test")
     assert [m.content for m in reloaded.messages] == ["Valid message"]
+
+
+def test_early_turn_token_overflow_triggers_emergency_compaction_and_llm_summary_bounded() -> None:
+    from mini_agent.llm.mock import MockLLMProvider
+
+    state = HarnessState(user_id="user_a", session_id="s_overflow")
+    # Only 2 turns (<= default keep_recent_turns=4), but huge token payload.
+    state.messages.append(Message(role="user", content="请读取超长文档 A", turn_id=1))
+    state.messages.append(Message(role="assistant", content="文档内容：" + ("很长的中文日志" * 120), turn_id=1))
+    state.messages.append(Message(role="user", content="继续追问", turn_id=2))
+    state.messages.append(Message(role="assistant", content="最新回答", turn_id=2))
+
+    cm = ContextManager(max_context_tokens=800, high_watermark=0.75, turn_threshold=12, keep_recent_turns=4)
+    assert cm.should_compact(state) is True
+
+    oversized_summary = "SUMMARY_" + ("X" * 5000) + "_END"
+    mock_llm = MockLLMProvider([LLMResponse(content=oversized_summary)])
+    assert cm.compact(state, llm=mock_llm, use_llm_summary=True) is True
+    assert state.compacted_turns == 1
+    assert len(split_into_turns(state.messages)) == 1
+    assert validate_tool_call_pairing(state.messages) is True
+    assert len(state.running_summary) <= 3100
+    assert state.running_summary.startswith("SUMMARY_")
+    assert state.running_summary.endswith("_END")

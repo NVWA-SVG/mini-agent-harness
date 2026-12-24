@@ -176,6 +176,8 @@ class AgentRuntime:
                 state,
                 llm=self.llm,
                 use_llm_summary=self.use_llm_summary,
+                system_prompt=self.system_prompt,
+                tool_schemas=tool_schemas,
             )
             if compacted:
                 self.session_manager.save_compaction(state)

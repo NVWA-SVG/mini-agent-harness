@@ -2,7 +2,7 @@
 
 > 从零用 Python 实现的最小可用 Agent Harness（**零 Agent 框架依赖**，无 LangGraph / OpenHands / OpenClaw / LangChain）。  
 > 对应《2026年 Agent harness 技术笔试题》Part 1 实战代码交付，并与 Part 2 架构设计答卷严格互证。  
-> 相关代码片段已进行简单阅读，关于架构设计题可看文档：[架构设计题.pdf](./架构设计题.pdf) 或者 [architecture_study_notes.md](./docs/architecture_study_notes.md)。
+> Part 2 架构设计答卷（五模块各选一题）：[docs/architecture_design.md](./docs/architecture_design.md) ｜ 黑白阅读版 PDF：[架构设计题.pdf](./架构设计题.pdf)。
 
 ## 核心特性
 
@@ -51,8 +51,8 @@ pytest -v -m live tests/test_live_deepseek.py
 ```
 
 最近一次实测结果：
-- 离线套件：`31 passed, 1 deselected in 2.47s`
-- 真机冒烟：`1 passed in 5.56s`（跨 `win1`/`win2` 真实调用 `weather` + `todo` 并校验隔离）
+- 离线套件：`33 passed, 1 deselected`
+- 真机冒烟：`1 passed`（跨 `win1`/`win2` 真实调用 `weather` + `todo` 并校验隔离）
 
 ### 3. 启动可视化 Web 控制台（FastAPI + 实时 SSE 三栏界面）
 
@@ -69,10 +69,10 @@ python server.py --host 127.0.0.1 --port 8000 --mock
 - **中栏（对话区）**：通过 `POST /api/chat/stream`（SSE）实时流式展示每一步 `llm` / `tool` / `compaction` / `loop_break` / `final` 事件，历史消息支持折叠查看工具轨迹。
 - **右栏（状态与可观测面板）**：当前会话隔离 Todo 增删改查、Context Token 水位条与 75% 阈值标线、`prompt_cache_hit_tokens` 命中率统计、`running_summary` 预览、「手动压缩」按钮与最近 Trace 时间线。
 
-后端并发与线程安全保障：
-- 同步路由使用普通 `def` 交由线程池执行，SSE 流式路由使用独立工作线程 + `asyncio.Queue`（`call_soon_threadsafe`），绝不阻塞事件循环；
-- `SessionLockPool` 按 `(user_id, session_id)` 加细粒度锁，同会话串行写、跨会话并发互不影响；
-- `RunTracer` 写文件加互斥锁，并通过 `run_turn(..., on_event=...)` 支持单请求级事件回调隔离。
+后端并发与流式边界说明：
+- `/api/chat/stream` 当前为 **Step 级 Trace SSE**（实时推送 `llm` / `tool` / `compaction` / `loop_break` / `final` 事件），并非 LLM Token 级流式输出；
+- 同步路由使用普通 `def` 交由线程池执行，SSE 路由使用独立工作线程 + `asyncio.Queue`（`call_soon_threadsafe`），绝不阻塞事件循环；
+- `SessionLockPool` 为进程内按 `(user_id, session_id)` 划分的细粒度互斥锁（同会话串行写、跨会话并发互不影响），`RunTracer` 写文件加锁并通过 `run_turn(..., on_event=...)` 做单请求回调隔离；生产级 `CancellationToken`、锁回收与分布式 Actor 演进设计见 [architecture_design.md](./docs/architecture_design.md) 模块四・题 2。
 
 主要 API 接口：
 
@@ -174,11 +174,13 @@ flowchart TB
 | 信息类型 | 是否进入跨轮 Context | 放置位置 / 处理策略 | 原因 |
 | :--- | :--- | :--- | :--- |
 | System Prompt + Tool Schemas | 是 | **L1–L6 静态前缀**（工具名固定排序） | 不含时间/动态 Todo，最大化 Prefix / KV Cache 命中 |
-| 历史压缩摘要 `running_summary` | 是（高水位触发后） | 紧随 System 之后，成对 `user`/`assistant` 消息 | 低频批量更新（默认 75% 水位 / 12 轮触发），避免每轮击穿缓存 |
+| 历史压缩摘要 `running_summary` | 是（高水位触发后） | 紧随 System 之后，成对 `user`/`assistant` 消息 | 低频批量更新（默认 75% 水位 / 12 轮触发；前 2–4 轮超高水位爆窗时降级保留最近 1 轮紧急折叠），摘要输入/输出均有界截断 |
 | 近期完整对话链（`user`/`assistant`/`tool`） | 是（保留最近 K 轮） | 活跃历史区 | 保障纯对话与带工具指代追问流畅、协议配对合法 |
 | 模型思考过程（`reasoning_content` / `<thought>`） | **否** | **仅写入 `trace.jsonl`**，不写入 `Message` | 防止跨厂商回填报错、减少 Token 浪费与上下文污染 |
 | 超长工具输出（>2000 字符） | 是（截断后） | **60% 头 + 40% 尾 Bounded Output** | 保留关键开头结构与尾部汇总，防止单次返回打爆窗口 |
 | 剩余步数提醒 `budget_hint` | 仅当前请求副本 | **L7–L8 尾部**（追加在最新 `tool` 或 `user` 消息） | 严格遵循 OpenAI/DeepSeek 角色交替，不污染静态前缀与持久化历史 |
+
+> **参数口径说明**：“最大轮次限制”在本项目中拆成两个清晰维度——① **单 Turn 最大工具步数** `max_steps=8`（防止单次提问死循环；触顶后会再发起 1 次禁工具的优雅总结调用，故 `trace.jsonl` 中可能看到 `step=9`，返回的 `steps` 仍记为 `8`）；② **活跃窗口压缩阈值** `compact_turn_threshold=12` / `compact_high_watermark=0.75`。
 
 ---
 
@@ -188,7 +190,7 @@ flowchart TB
 
 ### 1. 召回时机：双轨制
 
-- **Pre-turn 自动轻索引召回（已预留钩子）**：在每轮用户输入落盘前、高水位压缩检查之后，由 `AgentRuntime` 调用注入的 `memory_retriever(user_id, session_id, user_input)`（见 [runtime.py](./src/mini_agent/runtime.py)），适合注入高置信度、低 Token 占用的用户长期偏好或近期关键背景（Top-3）。
+- **Pre-turn 自动轻索引召回（已预留钩子）**：在每轮用户输入落盘前、高水位压缩检查之后，由 `AgentRuntime` 调用注入的 `memory_retriever(user_id, session_id, user_input)`（见 [runtime.py](./src/mini_agent/runtime.py)），适合注入高置信度、低 Token 占用的用户长期偏好或近期关键背景（Top-3）。*说明：最小 Agent 默认 CLI/Web 入口未强绑外部向量库，该能力已通过钩子解耦并在单元测试中验证 L7–L8 尾部注入与静态前缀不可变。*
 - **Agentic Tool 按需深召回（生产扩展位）**：当历史跨度大（如半个月前的细节）、轻索引不足以回答时，可注册 `memory_search` 工具由模型自主决定何时查库、查哪个时间范围。
 - **Query 前置改写与重排原则**：在接入外部记忆库时，应先结合近期 2 轮对话完成指代消解再检索，避免“上次那个多少钱”直接空召回；采用 **BM25 + Dense Vector 混合检索 + RRF 融合**，并叠加**分类型时间衰减**与**事实型 `Supersede` 冲突消解**（只召回 `status=active` 最新事实，旧记录保留追溯但不直接误导回答）。
 
@@ -238,7 +240,6 @@ flowchart TB
 
 ## 文档导航
 
-- [架构设计题答卷（五模块各选一题）](./docs/architecture_design.md)
-- [架构设计拓展题学习笔记（其余五题 · Markdown）](./docs/architecture_study_notes.md)
-- [架构设计题（黑白阅读版 PDF）](./架构设计题.pdf)
+- [架构设计题答卷（五模块各选一题 · Markdown）](./docs/architecture_design.md)
+- [架构设计题答卷（黑白阅读版 PDF）](./架构设计题.pdf)
 - [AI Prompt 与问题解决记录](./docs/ai_workflow.md)

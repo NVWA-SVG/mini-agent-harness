@@ -20,6 +20,17 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 SUMMARY_ACK_TEXT = "Understood, I have noted the earlier conversation summary."
+_MAX_SUMMARY_CHARS = 3000
+_MAX_LLM_SUMMARY_INPUT_CHARS = 12000
+
+
+def _bound_text(text: str, max_chars: int, marker_label: str) -> str:
+    if len(text) <= max_chars:
+        return text
+    head_len = int(max_chars * 0.6)
+    tail_len = max(0, max_chars - head_len - 40)
+    omitted = len(text) - head_len - tail_len
+    return f"{text[:head_len]}\n... [{marker_label}: omitted {omitted} chars] ...\n{text[-tail_len:]}"
 
 
 def estimate_tokens(text: str) -> int:
@@ -154,9 +165,9 @@ class ContextManager:
         system_prompt: str = "",
         tool_schemas: list[dict[str, Any]] | None = None,
     ) -> bool:
-        """High-watermark low-frequency compaction trigger to preserve KV Cache prefix."""
+        """High-watermark low-frequency compaction trigger (with early-turn overflow guard)."""
         turns = split_into_turns(state.messages)
-        if len(turns) <= self.keep_recent_turns:
+        if len(turns) < 2:
             return False
         token_threshold = int(self.max_context_tokens * self.high_watermark)
         estimated = estimate_messages_tokens(
@@ -165,21 +176,40 @@ class ContextManager:
             system_prompt=system_prompt,
             tool_schemas=tool_schemas,
         )
-        return estimated >= token_threshold or len(turns) >= self.turn_threshold
+        # Normal path: wait until we have more than keep_recent_turns.
+        if len(turns) > self.keep_recent_turns:
+            return estimated >= token_threshold or len(turns) >= self.turn_threshold
+        # Emergency early-turn guard: if 2-4 heavy turns already blew the token watermark, compact.
+        return estimated >= token_threshold
 
     def compact(
         self,
         state: HarnessState,
         llm: LLMProvider | None = None,
         use_llm_summary: bool = False,
+        system_prompt: str = "",
+        tool_schemas: list[dict[str, Any]] | None = None,
     ) -> bool:
         """Fold older complete turns into running_summary while keeping recent turns intact."""
         turns = split_into_turns(state.messages)
-        if len(turns) <= self.keep_recent_turns:
+        if len(turns) > self.keep_recent_turns:
+            keep_count = self.keep_recent_turns
+        elif len(turns) >= 2:
+            token_threshold = int(self.max_context_tokens * self.high_watermark)
+            estimated = estimate_messages_tokens(
+                state.messages,
+                state.running_summary,
+                system_prompt=system_prompt,
+                tool_schemas=tool_schemas,
+            )
+            if estimated < token_threshold:
+                return False
+            keep_count = 1
+        else:
             return False
 
-        older_turns = turns[: -self.keep_recent_turns]
-        recent_turns = turns[-self.keep_recent_turns :]
+        older_turns = turns[:-keep_count]
+        recent_turns = turns[-keep_count:]
         kept_messages = [msg for turn in recent_turns for msg in turn]
 
         # Enforce atomic pairing invariant before mutating state.
@@ -212,12 +242,22 @@ class ContextManager:
                     transcript_lines.append(f"Tool({msg.name}): {_clip(msg.content or '', 240)}")
                 elif msg.role == "assistant" and not msg.tool_calls:
                     transcript_lines.append(f"Assistant: {msg.content or ''}")
+        transcript_text = _bound_text(
+            "\n".join(transcript_lines),
+            _MAX_LLM_SUMMARY_INPUT_CHARS,
+            "transcript truncated",
+        )
+        bounded_existing = _bound_text(
+            existing_summary or "(none)",
+            _MAX_SUMMARY_CHARS,
+            "summary truncated",
+        )
         prompt = (
             "Update the concise running summary below with key facts, user preferences, "
             "important tool findings, and open tasks from the older conversation turns. "
             "Omit verbose filler.\n\n"
-            f"Existing Summary:\n{existing_summary or '(none)'}\n\n"
-            f"Older Turns:\n" + "\n".join(transcript_lines)
+            f"Existing Summary:\n{bounded_existing}\n\n"
+            f"Older Turns:\n{transcript_text}"
         )
         try:
             resp = llm.chat(
@@ -228,7 +268,10 @@ class ContextManager:
                 tools=None,
                 temperature=0.0,
             )
-            return (resp.content or "").strip() or None
+            raw_summary = (resp.content or "").strip()
+            if not raw_summary:
+                return None
+            return _bound_text(raw_summary, _MAX_SUMMARY_CHARS, "summary truncated")
         except Exception:
             return None
 

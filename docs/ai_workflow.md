@@ -1,46 +1,43 @@
 # AI Prompt 与问题解决记录
 
-> 本文档记录在完成《2026年 Agent harness 技术笔试题》过程中，如何借助 AI 进行**架构推演、代码生成、测试设计与问题定位**。核心原则是：**人定不变量与取舍，AI 加速实现与反推验证**。
+> 本文档真实记录在完成《2026年 Agent harness 技术笔试题》过程中，我如何用 AI 辅助设计推演、代码生成、审校抓 Bug 与收敛实现。核心分工：**人定硬不变量、做审查拍板；AI 负责快速落地、补测与结构化整理。**
 
 ---
 
-## 一、协作原则
+## 一、关键 Prompt 原文片段（节选）
 
-1. **先写约束再写代码**：把安全红线（零密钥入库、Schema 不暴露 `session_id`）、协议红线（OpenAI-compatible `tool_calls` 严格配对、`reasoning_content` 不跨轮回填）与缓存红线（L1–L6 静态前缀冻结、高水位低频压缩）固化为规划文件（`PLAN.md`），每次对话先读规划再动手。
-2. **可运行验收优先**：所有设计都落到最小可执行代码与确定性离线测试（`eval_cases.jsonl`），避免停留在纸面描述。
-3. **架构题与代码互证**：用自己踩过的协议与缓存问题反哺五道架构题，而不是让 AI 生成空泛八股。
+### 1. 规划与不变量锁定（开工阶段）
+> “我希望通过 Python 实现，使用本环境下的 DeepSeek API Key，五个模块的问题我都想学习一下。先别写代码，把规划写成 `PLAN.md`，每次对话先读一次以防忘记。核心约束：零 Agent 框架、代码层强注入 `session_id`（不让 LLM 填 ID）、高水位低频压缩保 KV Cache、用 Mock LLM 写 JSONL 离线评测集。”
 
----
+### 2. 代码审查与缺陷清零（加固阶段）
+> “检查整个仓库的真实 Bug 和安全边界：重点看 `cli.py` Rich 渲染是否吞方括号或误解析模型输出、中文/特殊字符 `session_id` 是否会文件碰撞、`LLMProviderError` 后是否留下悬空消息、`calculator.py` 是否有链式乘方 DoS、`LoopDetector` 能否抓交替死循环、Trace 是否记录 DeepSeek 的 `prompt_cache_hit_tokens`。”
 
-## 二、四个关键阶段的代表性 Prompt 与决策演进
+### 3. 可视化改造并发约束（Web UI 阶段）
+> “在现有核心引擎基础上接 FastAPI + SSE 三栏界面，必须处理三个坑：同步 `run_turn` 不能放进 `async def` 卡死事件循环；按 `(user_id, session_id)` 加细粒度锁防止连点并发写坏 JSONL；`RunTracer` 的 `on_event` 不能全局共享导致多请求事件串台。”
 
-### 阶段 1：题目拆解与个人资产盘点
-- **Prompt 思路**：完整读取飞书笔试题后，结合既有学习笔记（KV Cache 分层、DeerFlow 动静分离压缩、Stage 5 JSONL 评测集、Stage 6 `RunRecorder` 与止损熔断），识别可直接复用的强项与真正需要补齐的 3 个知识短板（Memory 衰减/冲突消解、Session Actor 并发调度、Anthropic vs OpenAI-compatible 底层协议差异）。
-- **关键决策**：将模块一选题调整为**题 2（200 轮对话压缩与流畅度）**，让 `context.py` 与架构答卷形成闭环；其余 5 题也沉淀为自用学习笔记防面试追问。
-
-### 阶段 2：核心 Harness 不变量约束与代码骨架搭建
-- **Prompt 思路**：明确禁止使用任何 Agent 框架；要求按 `config / types / llm / parser / tools / session / context / runtime / tracer / cli` 分层实现，并指定 4 条硬不变量：
-  1. `todo` 工具的 Pydantic Schema 中严禁出现 `session_id` / `user_id`，必须由 `ToolContext` 代码层强注入；
-  2. `ToolRegistry.get_schemas()` 按工具名排序，保证 Prefix Cache 稳定；
-  3. 压缩必须按完整用户回合切分，切分前校验 `validate_tool_call_pairing()`；
-  4. `DEEPSEEK_API_KEY` 仅从环境变量加载且 `repr=False`，绝不打印或提交。
-- **产出**：一次性落地 18 个源码与配置文件，无多余框架依赖。
-
-### 阶段 3：Stage 5 风格离线评测与安全门禁
-- **Prompt 思路**：引入 `MockLLMProvider`（深拷贝每次请求快照以断言前缀不可变与无 `reasoning_content` 泄漏），构建数据驱动的 `eval_cases.jsonl`（T01–T08），并增加静态安全扫描 `test_security.py` 与 `@pytest.mark.live` 可选真机冒烟测试。
-- **产出**：`pytest -v` 离线 20 项全绿（1.96s），`pytest -v -m live` 真机 DeepSeek 多窗口 `weather` + `todo` 隔离验证一次通过（5.97s）。
-
-### 阶段 4：架构设计题精写与文档收口
-- **Prompt 思路**：拒绝流水账与名词堆砌，每道提交题强制按“核心瓶颈 → Mermaid 架构/状态图 → 关键 Trade-off → 边界与代码印证”组织；将“Memory 召回时机与放置方式”同步写入 `README.md` 专项章节。
+### 4. 交付复盘与终检（提交前）
+> “对照飞书笔试题和真实 `logs/trace.jsonl` 再做一次挑刺 Review：检查 `search` 中文匹配是否误召回、前几轮单次爆窗是否触发压缩、手动 `/compact` 是否写 Trace、README 和 PDF 指向是否一致、以及架构题是否有漏洞。”
 
 ---
 
-## 三、关键工程问题与解决闭环（5 个真实踩坑点）
+## 二、真实发现并修复的 6 个工程缺陷（一手排错记录）
 
-| # | 问题 / 风险 | 根因分析 | 解决方案与代码落点 | 验证方式 |
+| # | AI 初版缺陷 | 我是怎么发现的 | 修复方案与代码落点 | 回归验证 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1** | **多窗口 Todo 串台与越权风险** | 若把 `session_id` 放进 Tool Schema 让 LLM 自己填，模型幻觉或上下文混淆时极易把窗口 1 待办写进窗口 2 | 搬迁 RBAC 隔离铁律：从 `TodoArgs` 彻底剔除身份字段，由 `AgentRuntime` 构造 `ToolContext(user_id, session_id)` 强注入，落盘路径按 `{user_id}/{session_id}.json` 物理隔离（[todo.py](../src/mini_agent/tools/todo.py)） | `test_todo_physical_isolation_and_persistence_reload`、`T04`、`test_no_identity_fields_leaked_in_tool_schemas` 与真机 DeepSeek 测试 |
-| **2** | **动态注入破坏角色顺序与 KV Cache** | 若在历史中部插入 `system` role 塞步数提示或记忆召回，OpenAI/DeepSeek 严格校验可能报错，同时字节变化会击穿 L1–L6 Prefix Cache | 静动分离：`system` 前缀保持字节不变；`memory_context` 与 `budget_hint` 仅在 `build_messages()` 返回的**请求副本**中挂载到最新 `user` / `tool` 消息上，不改动磁盘持久化历史（[context.py](../src/mini_agent/context.py)） | `test_build_messages_keeps_static_prefix_immutable_with_tail_injections` |
-| **3** | **上下文压缩劈裂工具调用配对** | 若按固定消息条数 `messages[-N:]` 截断，很可能把 `assistant(tool_calls)` 切走而留下孤立的 `tool` 消息，导致后续 LLM 请求 400 | 先按 `user` 消息边界 `split_into_turns()` 分组，再在变更 `state.messages` 前强制执行 `validate_tool_call_pairing()` 校验，配合高水位低频触发（[context.py](../src/mini_agent/context.py)） | `test_tool_call_pairing_validation`、`test_high_watermark_compaction_preserves_atomic_tool_pairs_and_hysteresis`、`T06` |
-| **4** | **思考内容跨轮污染与单次畸形 JSON 崩盘** | 推理模型返回的 `reasoning_content` 或 `<thought>` 若回填到下一轮易触发兼容报错并浪费 Token；模型偶发畸形 JSON 参数若直接 `json.loads` 抛异常会炸掉主循环 | `parser.py` 剥离思考文本并只写入 `StepTrace.reasoning`，`Message.to_openai_dict()` 永不输出 `reasoning_content`；JSON 解析失败、未知工具、校验错误、工具异常全部包装为结构化错误 Observation 回灌模型自愈（[parser.py](../src/mini_agent/parser.py)、[registry.py](../src/mini_agent/tools/registry.py)） | `test_reasoning_content_never_echoed_across_turns`、`T07` |
-| **5** | **工作区混杂个人文件防误提交** | 初始工作目录中包含个人简历预览图与本地规划笔记，若直接 `git init` 极易误提交无关文件或敏感信息 | 将所有可交付代码与文档完全隔离在独立子目录 `mini-agent-harness/` 下，配置 `.gitignore` 忽略 `.env`、`data/`、`logs/`，并编写 `test_security.py` 扫描硬编码密钥 | `test_no_hardcoded_api_keys_in_repo` 与最终提交前 `git status` / `git log -p` 复核 |
+| **1** | **`search` 中文单字误召回**：真实调用 `search(query="红楼梦 作者")` 竟返回了“高效周报写作模板” | 翻查本地 `logs/trace.jsonl` 第 10 行，发现单个“作”字撞上了“写**作**模板”，且 `score > 0` 即命中 | 在 [search.py](../src/mini_agent/tools/search.py) 改为 ASCII 词（>=2 字符）+ 中文 **2-gram（双字切词）** + 最低分阈值 `score >= 2`（仅单字查询回退单字匹配） | `test_search_chinese_bigram_prevents_single_char_false_positive` |
+| **2** | **中文/特殊字符会话名碰撞**：`/new 测试` 与 `/new 周报` 清洗后都变成 `__`，落进同一个 `.jsonl` 和 Todo `.json`，直接破坏多窗口隔离 | 审查 `todo.py` 中 `sanitize_path_segment()` 的正则替换逻辑时发现 | 改为「可读 ASCII 前缀 + 原始字符串 SHA-256 前 10 位」（[todo.py](../src/mini_agent/tools/todo.py)），并将 `TodoStore._save` 改为临时文件 + `os.replace()` 原子写入 | `test_unicode_session_ids_do_not_collide` |
+| **3** | **Rich 终端吞日志前缀 & 未转义模型输出**：终端打印 `[llm]` 被当成样式标签吞掉，且回复含方括号可能误解析 | 实跑 `cli.py --verbose` 时发现输出变成 `step=1 (998.2ms)`，前面的 `[llm]` 消失 | 在 [cli.py](../cli.py) 统一转义 `\[llm]`/`\[tool]`/`\[compact]`，并对 `result.answer`、会话名、待办标题等动态文本调用 `rich.markup.escape()`；新增 `/user` 切换与启动缺失 Key 友好提示 | 手工实跑 CLI + `pytest` |
+| **4** | **`calculator` 链式乘方 DoS 风险**：只限单次指数 `<= 1000`，仍可执行 `(10 ** 1000) ** 1000` 或超深嵌套表达式 | 安全边界审查 AST 求值器时发现 | 增加表达式长度（256）、AST 节点数（64）、嵌套深度（12）、`exp * log10(|base|) <= 100` 与 `math.isfinite` 检查（[calculator.py](../src/mini_agent/tools/calculator.py)） | `test_calculator_dos_protections`（测试途中还顺手踩到 Python `ast.parse` 会折叠纯括号与左结合链式加法优先撞深度限制） |
+| **5** | **异常悬空回合 + 前几轮爆窗 + 手动压缩漏 Trace**：① `LLMProviderError` 直接返回导致连续两条 `user`；② 前 2–4 轮超大文档不触发压缩且 LLM 摘要无长度上限；③ 手动 `/compact` 不落 `trace.jsonl` | 代码 Review + 对照观测日志逐项核查 | ① 报错时补写闭合 `assistant` 消息（[runtime.py](../src/mini_agent/runtime.py)）；② `should_compact`/`compact` 增前几轮超高水位紧急保留 1 轮兜底，`_llm_summarize` 加输入/输出有界截断（[context.py](../src/mini_agent/context.py)）；③ CLI & Server 手动 `/compact` 补写 `event_type="compaction"` Trace | `test_llm_provider_error_closes_turn_cleanly`、`test_early_turn_token_overflow_triggers_emergency_compaction_and_llm_summary_bounded`、`test_sync_chat_sse_stream_and_compact` |
+| **6** | **Web 并发写竞态与 Trace 串台**：原 `RunTracer` 无写入锁且仅支持全局 `on_event`；同步 `run_turn` 若放进 `async def` 会卡死事件循环 | 接入 FastAPI + SSE 前的架构评审 | `RunTracer` 加文件写锁与 `extra_on_event`；`runtime.run_turn(..., on_event=...)` 支持单请求回调隔离；`SessionLockPool` 按 `(user_id, session_id)` 串行锁；SSE 用工作线程 + `loop.call_soon_threadsafe` 投递队列（[server.py](../src/mini_agent/server.py)） | `test_same_session_serialized_and_cross_session_traces_isolated` |
+
+---
+
+## 三、交付前自检与纠偏（把关动作）
+
+1. **修正交付文档一致性**：发现仓库根目录最初误导出了拓展学习笔记 PDF，且 README 措辞不够聚焦——立即改为从精选 5 题主答卷 [architecture_design.md](./architecture_design.md) 重新导出黑白打印版 [架构设计题.pdf](../架构设计题.pdf)，并将拓展笔记移出公开仓库（仅留本地学习），严格呼应笔试“每模块选一题”。
+2. **修正架构题 3 处技术盲区**：补齐模块二・题 1 的“时效敏感型重查 vs 稳定偏好复用”语义分流；补齐模块四・题 2 的“外部不可逆副作用工具 Interrupt 后标记 `interrupted_unknown_side_effect`”；修正模块五・题 1 中关于“协议封装形态 vs 模型/服务端能力现状”的归因。
+3. **测试与安全基准**：
+   - 离线测试：`pytest -v`（含 `eval_cases.jsonl` T01–T08、FastAPI/SSE 并发测试、`test_security.py` 静态密钥与 Schema 泄漏扫描）→ **`33 passed, 1 deselected`**；
+   - 真机冒烟：`pytest -v -m live tests/test_live_deepseek.py`（环境变量注入 `DEEPSEEK_API_KEY`，跨窗口真实调用 `weather` + `todo`）→ **`1 passed`**；
+   - Git 历史与暂存区扫描确认**零密钥、零 `.env` / `data/` / `logs/` / 个人无关文件**。

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import uuid
 from pathlib import Path
 
 from rich.console import Console
@@ -15,7 +16,7 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from mini_agent.config import AgentConfig
-from mini_agent.context import ContextManager
+from mini_agent.context import ContextManager, DEFAULT_SYSTEM_PROMPT
 from mini_agent.llm.base import LLMProvider, LLMProviderError
 from mini_agent.llm.deepseek import DeepSeekProvider
 from mini_agent.llm.mock import MockLLMProvider
@@ -206,9 +207,31 @@ def main() -> None:
             continue
         if user_input == "/compact":
             state = session_manager.get_or_create(current_user, current_session)
-            ok = context_manager.compact(state, llm=llm, use_llm_summary=not args.mock)
+            before_count = len(state.messages)
+            ok = context_manager.compact(
+                state,
+                llm=llm,
+                use_llm_summary=not args.mock,
+                system_prompt=DEFAULT_SYSTEM_PROMPT,
+                tool_schemas=registry.get_schemas(),
+            )
             if ok:
                 session_manager.save_compaction(state)
+                tracer.record(
+                    StepTrace(
+                        trace_id=uuid.uuid4().hex[:12],
+                        user_id=current_user,
+                        session_id=current_session,
+                        turn_id=state.total_turns,
+                        step=0,
+                        event_type="compaction",
+                        compacted=True,
+                        detail=(
+                            f"manual_compact: messages {before_count} -> {len(state.messages)}; "
+                            f"compacted_turns={state.compacted_turns}"
+                        ),
+                    )
+                )
                 console.print(
                     f"Compacted. compacted_turns={state.compacted_turns}, active_msgs={len(state.messages)}"
                 )

@@ -158,6 +158,11 @@ def test_sync_chat_sse_stream_and_compact(tmp_path: Path) -> None:
     assert comp["compacted_turns"] >= 1
     assert "广州" in comp["running_summary"]
 
+    hist = client.get("/api/sessions/win1/history?user_id=user_a").json()
+    compaction_events = [ev for ev in hist["recent_traces"] if ev.get("event_type") == "compaction"]
+    assert len(compaction_events) >= 1
+    assert "manual_compact" in (compaction_events[-1].get("detail") or "")
+
 
 def test_same_session_serialized_and_cross_session_traces_isolated(tmp_path: Path) -> None:
     class _SlowEchoLLM(LLMProvider):

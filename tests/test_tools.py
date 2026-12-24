@@ -236,3 +236,33 @@ def test_calculator_dos_protections() -> None:
         quad = f"({pair}+{pair})"
         octa = f"({quad}+{quad})"
         safe_eval_math(f"({octa}+{octa})+({octa}+{octa})")
+
+
+def test_search_chinese_bigram_prevents_single_char_false_positive(tmp_path: Path) -> None:
+    registry = create_default_registry()
+    ctx = _make_ctx(tmp_path)
+
+    # Regression for real trace.jsonl bug: "红楼梦 作者" must NOT match "高效周报写作模板" on "作".
+    miss = registry.execute(
+        ToolCall(id="s_miss", name="search", raw_arguments="{}", arguments={"query": "红楼梦 作者"}),
+        ctx,
+    )
+    miss_data = json.loads(miss.content)
+    assert miss.ok and miss_data["count"] == 0 and miss_data["results"] == []
+
+    # Valid Chinese bigram & ASCII queries still hit expected entries.
+    hit_cn = registry.execute(
+        ToolCall(id="s_cn", name="search", raw_arguments="{}", arguments={"query": "周报模板"}),
+        ctx,
+    )
+    hit_cn_data = json.loads(hit_cn.content)
+    assert hit_cn.ok and hit_cn_data["count"] >= 1
+    assert "周报" in hit_cn_data["results"][0]["title"]
+
+    hit_en = registry.execute(
+        ToolCall(id="s_en", name="search", raw_arguments="{}", arguments={"query": "KV Cache"}),
+        ctx,
+    )
+    hit_en_data = json.loads(hit_en.content)
+    assert hit_en.ok and hit_en_data["count"] >= 1
+    assert "KV Cache" in hit_en_data["results"][0]["title"]

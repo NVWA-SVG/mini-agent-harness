@@ -1,8 +1,6 @@
 # 架构设计题答卷（五模块各选一题）
 
-> 本文档对应《2026年 Agent harness 技术笔试题》第二部分，五个模块各选一道核心工程题作答。所有设计均强调**工程约束、真实 Trade-off 与边界处理**，并尽可能与本仓库 [`mini-agent-harness`](../README.md) 的代码实现互相印证。
->
-> 其余 5 道未提交的拓展题学习笔记见 [architecture_study_notes.md](./architecture_study_notes.md)。
+> 本文档对应《2026年 Agent harness 技术笔试题》第二部分，五个模块各选一道核心工程题作答。所有设计均强调**工程约束、真实 Trade-off 与边界处理**，并与本仓库 [`mini-agent-harness`](../README.md) 的代码实现互相印证。
 
 ---
 
@@ -54,7 +52,7 @@ flowchart LR
 | **摘要丢失精确数字/代码** | 精确值（价格、ID、文件名、参数）由结构化提取规则或独立状态表锁死，不完全交给自由文本摘要。 |
 | **摘要器 LLM 失败/超时** | 降级到确定性规则摘要兜底（提取每轮 User 意图、关键工具名与输出首段、Assistant 结论），保证主链路不炸。 |
 
-> **代码印证**：上述高水位触发（`compact_high_watermark=0.75`）、完整回合切分（`split_into_turns`）、配对校验（`validate_tool_call_pairing`）、`running_summary` 有界折叠及 60/40 Bounded Output 已在本仓库 [context.py](../src/mini_agent/context.py) 与 [registry.py](../src/mini_agent/tools/registry.py) 中落地。
+> **代码印证**：上述高水位触发（`compact_high_watermark=0.75`，且在前 2–4 轮超高水位爆窗时自动降级保留最近 1 轮紧急折叠）、完整回合切分（`split_into_turns`）、配对校验（`validate_tool_call_pairing`）、`running_summary` 与摘要输入有界截断、以及 60/40 Bounded Output 已在本仓库 [context.py](../src/mini_agent/context.py) 与 [registry.py](../src/mini_agent/tools/registry.py) 中落地。
 
 ---
 
@@ -71,16 +69,20 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    Q["User Input (如: 上次那个方案多少钱?)"] --> Rewrite["Step 1: 结合近期对话做指代消解 / Query 改写"]
-    Rewrite --> Hybrid["Step 2: 混合检索 (BM25 关键词 + Dense Vector 语义)"]
-    Hybrid --> Rank["Step 3: 综合重排 (RRF + 时间衰减 + 强化频次)"]
-    Rank --> Resolve["Step 4: 冲突消解 (仅取 active 版本, 过滤 superseded 旧事实)"]
-    Resolve --> Gate{"置信度达标?"}
-    Gate -->|高置信度 / 轻索引| Tail["Step 5: 注入 L7-L8 尾部动态区 (memory_context 标签)"]
-    Gate -->|低置信度 / 需深查| Tool["Agent 按需调用 memory_search 深召回"]
-    Tail --> Reply["自然衔接回答 (带轻量确认, 避免突兀)"]
-    Tool --> Reply
+    Q["User Input (如: 去广州出差穿什么? / 上次那个方案多少钱?)"] --> Rewrite["Step 1: 结合近期对话做指代消解 / Query 改写"]
+    Rewrite --> Intent{"Step 2: 语义分流 (时效敏感重查 vs 历史回忆)"}
+    Intent -->|"实时/时效敏感 (天气/股价/票价)"| LiveTool["重调实时工具 + 仅从 Memory 复用稳定偏好 (如怕冷/直飞)"]
+    Intent -->|"回忆旧决策/个人偏好/历史方案"| Hybrid["Step 3: 混合检索 (BM25 + Dense Vector + RRF)"]
+    Hybrid --> Rank["Step 4: 分类型时间衰减 + 强化频次重排"]
+    Rank --> Resolve["Step 5: 冲突消解 (仅取 active, 过滤 superseded 旧事实)"]
+    Resolve --> Tail["Step 6: 注入 L7-L8 尾部动态区 (memory_context 标签)"]
+    LiveTool --> Tail
+    Tail --> Reply["自然衔接回答 (对陈旧事实轻量确认, 避免突兀)"]
 ```
+
+0. **核心前提：时效敏感型重查 vs 个人偏好复用（语义分流）**
+   - 半个月前问过“去广州穿什么 / 某只股票多少钱”，半个月后再问并不是要从 Memory 里翻出半个月前的旧天气或旧价格；
+   - **正确做法是把“实时事实”和“稳定偏好”拆开**：实时事实必须重新调用 `weather` / `search` 工具获取最新值，只从 Memory 召回用户稳定偏好（如“怕冷”“偏好直飞”“回答简洁”）用来个性化组织答案。
 
 1. **召回时机：双轨制**
    - **Pre-turn 轻索引自动召回**：回合开始前先做一次低延迟检索，只注入高置信度 Top-3 条摘要或偏好标签（控制 Token 预算，如 ≤300 tokens）。
@@ -189,7 +191,7 @@ stateDiagram-v2
 | :--- | :--- | :--- | :--- |
 | **Queue（排队）** | 默认安全策略；独立新话题或“顺便问一句” | 暂存 `user_queue`，向前端回 ACK（“已收到，当前任务完成后处理”），等本 Turn 进入 `Idle` 后 FIFO 执行 | 零并发写，天然安全 |
 | **Steer（安全点注入）** | 补充约束/纠偏（如“对了只查明天”“别用方案 A 了”） | 暂存 `steer_buffer`；在下一个 **Safe Point**（当前 step 工具闭合后）注入上下文，调整后续决策而不重头再来 | 不撕裂进行中的工具调用 |
-| **Interrupt（打断取消）** | 显式停止/强改目标（“停下”“算了换成查北京”） | 触发共享 **`CancellationToken`**，中止 SSE 流与挂起的子协程（`task.cancel()` + `await` 防野协程泄漏）；若已有 `assistant(tool_calls)` 落盘但部分工具未返回，**必须补写 `status="cancelled"` 的占位 `tool` 结果**，再开启新 Turn | 保证历史序列 100% 合法，下一轮绝不 400 |
+| **Interrupt（打断取消）** | 显式停止/强改目标（“停下”“算了换成查北京”） | 触发共享 **`CancellationToken`**，中止 SSE 流与挂起的子协程（`task.cancel()` + `await` 防野协程泄漏）；若已有 `assistant(tool_calls)` 落盘但部分工具未返回，按副作用属性补写占位结果 | **区分副作用**：只读/幂等工具补 `status="cancelled"`；已发出的**外部不可逆写工具**（发邮件、下单、扣费）进程内取消无法撤回远端状态，必须补写 `status="interrupted_unknown_side_effect"` + `idempotency_key` 查单指引，严防模型盲目重试导致双发 |
 
 3. **工程补充边界**
    - **防抖合并**：用户 2 秒内连发 3 条短消息时，合并成一个批次消费，避免连续触发 3 轮重复 LLM 调用。
@@ -221,8 +223,8 @@ flowchart LR
 | 对比维度 | Claude Code（Anthropic Messages API） | 国内 GLM / 豆包 / DeepSeek（OpenAI-compatible FC） |
 | :--- | :--- | :--- |
 | **消息与思考结构** | 原生异构 **`content` Blocks 数组**，`thinking` / `text` / `tool_use` / `tool_result` 可在同一条消息内自然交错；`tool_result` 直接作为 `user` 消息内的块严格关联 `tool_use_id` | 顶层平铺 `content` + 独立 `tool_calls` 列表；思考内容通常外挂在非标准的 `reasoning_content`（不同厂商字段名、是否回传要求各异，容易出现协议兼容坑） |
-| **参数载体与转义稳定性** | `tool_use.input` 在结构上是原生对象（流式走 `input_json_delta` 增量块），配合极简原子编辑原语（局部 `Edit` 而非整文件重写），显著降低转义报错率 | `function.arguments` 是**字符串化 JSON**；当输出大段代码、多行换行、反斜杠或嵌套引号时，容易发生二次转义错误、引号未闭合或截断导致 `JSONDecodeError` |
-| **缓存控制与上下文纪律** | 协议提供**显式 `cache_control` 断点**，Harness 可精准冻结工具定义、系统规范与项目说明；配合大输出截断落盘 + 按需 `Grep/Read`，KV Cache 命中极其可控 | 多为厂商服务端**隐式自动前缀缓存**，对字节改动敏感，跨厂商切换时缓存行为黑盒、甚至因 Schema/字段序列化微差导致缓存频繁失效 |
+| **参数载体与转义稳定性** | 底层解码仍生成 JSON token 流，但由服务端解析并封装为原生 `tool_use.input` 对象（流式走 `input_json_delta`）；配合局部 `Edit` 等原子原语替代整文件重写，显著降低大文本转义报错率 | `function.arguments` 直接暴露为**字符串化 JSON**；但翻车根因不只是“封装形态”，更取决于模型本身的长结构化输出能力与工具设计——当强迫模型单次塞入数千行代码/引号/反斜杠时更易出现未闭合或截断 |
+| **缓存控制与上下文纪律** | 协议提供**显式 `cache_control` 断点**，Harness 可精准冻结工具定义、系统规范与项目说明；配合大输出截断落盘 + 按需 `Grep/Read`，KV Cache 命中可控 | 早期多为隐式自动前缀缓存，但近年 DeepSeek / GLM / 豆包等也已陆续支持上下文缓存（如本仓库 `trace.jsonl` 实测 DeepSeek 返回 `prompt_cache_hit_tokens`）与结构化约束输出；主要痛点在于**跨厂商字段与行为差异** |
 | **工具粒度设计哲学** | **极简高组合原语**（如 Shell、Read、Edit、Grep、Glob）+ Hooks 外挂护栏，把“怎么组合工具”交给强推理模型，Schema Token 极省 | 常见生态习惯偏向**细碎业务 Function Calling**（几十上百个垂直 API Schema），上手直观、权限好切分，但易造成 Schema 膨胀与决策混淆 |
 
 ### 2. 各自优缺点与工程选型建议
@@ -233,6 +235,8 @@ flowchart LR
 - **OpenAI-compatible FC 范式**
   - *优点*：事实上的跨厂商通用标准，一套代码可无缝切换 DeepSeek / GLM / 豆包 / Qwen / GPT；结构化参数易于对接企业既有微服务与严格审计。
   - *缺点*：厂商差异导致 `reasoning_content`、并行 `tool_calls`、Strict Schema 兼容性碎片化；大段代码写入易踩 JSON 转义坑；若缺乏容错解析，单次畸形 JSON 就会打断主循环。
+
+> **补充客观区分**：谈两者差异时，应把**“协议范式差异”**（Content Blocks + 显式断点 vs `tool_calls` + 跨厂商扩展字段）与**“模型/服务端能力现状”**（长 JSON 稳定性、缓存支持度）分开看——避免将单一厂商工程体验简单归因于协议封装形式。
 
 ### 3. 实用工程落地原则
 

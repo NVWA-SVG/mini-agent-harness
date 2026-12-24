@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import threading
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
@@ -297,13 +298,31 @@ def create_app(
     def compact_session(session_id: str, req: CompactRequest) -> dict[str, Any]:
         with locks.get(req.user_id, session_id):
             state = session_manager.get_or_create(req.user_id, session_id)
+            before_count = len(state.messages)
             compacted = context_manager.compact(
                 state,
                 llm=provider,
                 use_llm_summary=use_llm_summary,
+                system_prompt=DEFAULT_SYSTEM_PROMPT,
+                tool_schemas=tool_schemas,
             )
             if compacted:
                 session_manager.save_compaction(state)
+                tracer.record(
+                    StepTrace(
+                        trace_id=uuid.uuid4().hex[:12],
+                        user_id=req.user_id,
+                        session_id=session_id,
+                        turn_id=state.total_turns,
+                        step=0,
+                        event_type="compaction",
+                        compacted=True,
+                        detail=(
+                            f"manual_compact: messages {before_count} -> {len(state.messages)}; "
+                            f"compacted_turns={state.compacted_turns}"
+                        ),
+                    )
+                )
             recent_traces = tracer.read_session_traces(req.user_id, session_id, limit=60)
             stats = _context_stats(state, recent_traces)
         return {"ok": True, "compacted": compacted, **stats}
