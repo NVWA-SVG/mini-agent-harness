@@ -29,6 +29,7 @@ HELP_TEXT = """Commands:
   /new [id]      Create and switch to a new session
   /switch <id>   Switch to an existing (or new) session
   /sessions      List all sessions for the current user
+  /user <id>     Switch active user_id (loads that user's sessions)
   /todos         Show todos isolated to the current session
   /compact       Manually trigger context compaction if eligible
   /trace         Show trace log path
@@ -185,6 +186,23 @@ def main() -> None:
             current_session = parts[1].strip()
             session_manager.get_or_create(current_user, current_session)
             console.print(f"Switched to session: [cyan]{escape(current_session)}[/cyan]")
+            continue
+        if user_input.startswith("/user"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print(
+                    f"Current user: [cyan]{escape(current_user)}[/cyan] | "
+                    "[yellow]Usage: /user <user_id>[/yellow]"
+                )
+                continue
+            current_user = parts[1].strip()
+            existing = session_manager.list_sessions(current_user)
+            current_session = existing[0]["session_id"] if existing else "win1"
+            session_manager.get_or_create(current_user, current_session)
+            console.print(
+                f"Switched to user: [cyan]{escape(current_user)}[/cyan] | "
+                f"session: [cyan]{escape(current_session)}[/cyan]"
+            )
             continue
         if user_input == "/compact":
             state = session_manager.get_or_create(current_user, current_session)

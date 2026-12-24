@@ -1,7 +1,8 @@
 # mini-agent-harness
 
 > 从零用 Python 实现的最小可用 Agent Harness（**零 Agent 框架依赖**，无 LangGraph / OpenHands / OpenClaw / LangChain）。  
-> 对应《2026年 Agent harness 技术笔试题》Part 1 实战代码交付，并与 Part 2 架构设计答卷严格互证。
+> 对应《2026年 Agent harness 技术笔试题》Part 1 实战代码交付，并与 Part 2 架构设计答卷严格互证。  
+> 相关代码片段已进行简单阅读，关于架构设计题可看文档：[架构设计题.pdf](./架构设计题.pdf) 或者 [architecture_study_notes.md](./docs/architecture_study_notes.md)。
 
 ## 核心特性
 
@@ -88,15 +89,52 @@ python server.py --host 127.0.0.1 --port 8000 --mock
 
 ### 4. 启动交互式多窗口 CLI
 
+#### 启动时指定用户与对话窗口
+
 ```bash
 # 连接真实 DeepSeek API（带 --verbose 实时打印每步 trace）
 python cli.py --user user_a --session win1 --verbose
+
+# 以另一个用户、另一个窗口启动（完全隔离）
+python cli.py --user user_b --session 周报 --verbose
 
 # 离线演示模式（不消耗 API Token）
 python cli.py --user user_a --session win1 --mock --verbose
 ```
 
-CLI 内置命令：`/new [id]`（新建并切换窗口）、`/switch <id>`（切换窗口）、`/sessions`（列出窗口）、`/todos`（查看当前窗口隔离待办）、`/compact`（手动压缩）、`/trace`（查看日志路径）、`/help`、`/exit`。
+#### 交互过程中切换对话与用户
+
+进入 CLI 后，可直接输入斜杠命令随时新建/切换对话窗口或切换用户，提示符会实时显示当前 `[user_id/session_id]`：
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `/new [id]` | 为当前用户新建并切换到一个对话窗口（不填 `id` 自动生成，支持中文窗口名） |
+| `/switch <id>` | 切换到指定 `session_id`（已存在则恢复历史与待办，不存在则新建） |
+| `/sessions` | 列出当前用户的全部对话窗口、回合数与已压缩回合数（`*` 标记当前窗口） |
+| `/user <user_id>` | 切换当前 `user_id`，并自动载入该用户的首个已有会话（无会话时创建 `win1`） |
+| `/todos` | 查看当前 `(user_id, session_id)` 隔离的待办列表 |
+| `/compact` | 手动触发上下文压缩（满足最少回合数时生效） |
+| `/trace` | 显示 `trace.jsonl` 日志文件的完整路径 |
+| `/help` | 查看命令帮助 |
+| `/exit` | 退出 CLI（也可输入 `/quit`） |
+
+多窗口与多用户切换示例：
+
+```text
+[user_a/win1] > 查广州明天天气并记带伞待办
+[user_a/win1] > /new 周报
+Switched to new session: 周报
+[user_a/周报] > 帮我记下周五前完成周报初稿
+[user_a/周报] > /sessions
+ * 周报 | turns=1 compacted=0 active_msgs=...
+   win1 | turns=1 compacted=0 active_msgs=...
+[user_a/周报] > /switch win1
+Switched to session: win1
+[user_a/win1] > /todos          # 只会看到 win1 的带伞待办
+[user_a/win1] > /user user_b
+Switched to user: user_b | session: win1
+[user_b/win1] > /todos          # 与 user_a 完全隔离
+```
 
 ---
 
@@ -201,5 +239,6 @@ flowchart TB
 ## 文档导航
 
 - [架构设计题答卷（五模块各选一题）](./docs/architecture_design.md)
-- [架构设计拓展题学习笔记（其余五题）](./docs/architecture_study_notes.md)
+- [架构设计拓展题学习笔记（其余五题 · Markdown）](./docs/architecture_study_notes.md)
+- [架构设计题（黑白阅读版 PDF）](./架构设计题.pdf)
 - [AI Prompt 与问题解决记录](./docs/ai_workflow.md)
